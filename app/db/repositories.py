@@ -6,7 +6,7 @@ from datetime import UTC
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Select, case, func, or_, select
+from sqlalchemy import Float, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Document, DocumentChunk, DriveFile
@@ -69,8 +69,8 @@ class ChunkRepository:
         if dialect == "postgresql":
             vector = func.to_tsvector("german", DocumentChunk.normalized_text)
             ts_query = func.websearch_to_tsquery("german", query)
-            rank = func.ts_rank_cd(vector, ts_query)
-            statement: Select[tuple[DocumentChunk, Document, DriveFile, float]] = (
+            rank = type_coerce(func.ts_rank_cd(vector, ts_query), Float)
+            statement = (
                 select(DocumentChunk, Document, DriveFile, rank.label("rank"))
                 .join(Document, Document.id == DocumentChunk.document_id)
                 .join(DriveFile, DriveFile.id == Document.drive_file_id)
@@ -122,7 +122,7 @@ class ChunkRepository:
         patterns = [self._identifier_pattern(value, allow_bare=True) for value in identifiers]
         metadata_conditions = [or_(DriveFile.name.regexp_match(pattern), DriveFile.folder_path.regexp_match(pattern))
                                for pattern in patterns]
-        metadata_rank = case((or_(*metadata_conditions), 2.0), else_=1.0)
+        metadata_rank = type_coerce(case((or_(*metadata_conditions), 2.0), else_=1.0), Float)
         rows = (
             await self.session.execute(
                 select(DocumentChunk, Document, DriveFile, metadata_rank.label("exact_rank"))

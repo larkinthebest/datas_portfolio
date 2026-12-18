@@ -129,7 +129,7 @@ def iter_xlsx_rows(content: bytes) -> Iterator[tuple[str, int, list[object], lis
             if kind == "b":
                 return bool(int(raw))
             if kind == "d":
-                return from_ISO8601(raw)  # type: ignore[no-untyped-call]
+                return from_ISO8601(raw)
             if kind != "n":
                 return str(raw)
             value = float(raw) if any(c in raw for c in ".Ee") else int(raw)
