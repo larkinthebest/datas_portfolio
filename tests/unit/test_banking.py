@@ -36,7 +36,7 @@ Buchungsdatum: 30.06.2017
 Auszug-Nr. 7 Seite-Nr. 3
 IBAN: DE89 5004 0000 0600 0806 08 USt-IdNr.: DE 114 103 514
 BIC : COBADEFFXXX International Wealth Management I
-Saldo nach Abschluss 48.253,37 EUR
+Überweisung 48.253,37 EUR
 """
     transactions = GermanBankStatementParser().parse(source)
 

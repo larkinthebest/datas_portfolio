@@ -18,3 +18,4 @@ secrets/
 *.pem
 *.key
 *.sqlite3
+/.backups/

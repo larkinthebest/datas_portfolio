@@ -11,7 +11,7 @@ from app.api.routes.health import router as health_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.db.session import create_engine, create_session_factory
-from app.integrations.embeddings import create_embedding_provider
+from app.integrations.embeddings import OpenAIEmbeddingProvider, create_embedding_provider
 from app.integrations.gemini import GeminiProvider
 from app.integrations.pinecone import PineconeVectorStore
 from app.rag.adapters import PineconeSemanticRetriever
@@ -43,10 +43,12 @@ def create_app() -> FastAPI:
                 host=settings.pinecone_host,
                 namespace_prefix=settings.pinecone_namespace_prefix,
             )
-            await vector_store.validate_dimension()
             app.state.semantic_retriever = PineconeSemanticRetriever(embeddings, vector_store)
         yield
         await app.state.gemini.close()
+        semantic = app.state.semantic_retriever
+        if semantic is not None and isinstance(semantic.embeddings, OpenAIEmbeddingProvider):
+            await semantic.embeddings.close()
         await engine.dispose()
 
     app = FastAPI(

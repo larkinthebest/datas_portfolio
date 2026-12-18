@@ -20,6 +20,8 @@ dependencies = [
   "google-genai>=1.30,<2",
   "httpx>=0.28,<1",
   "openpyxl>=3.1,<4",
+  "xlrd>=2.0.2,<3",
+  "lxml>=5,<7",
   "pinecone>=7,<9",
   "prometheus-client>=0.22,<1",
   "pydantic>=2.11,<3",
@@ -30,12 +32,12 @@ dependencies = [
   "SQLAlchemy[asyncio]>=2.0.43,<3",
   "structlog>=25.4,<26",
   "tenacity>=9.1,<10",
+  "tiktoken>=0.11,<1",
   "uvicorn[standard]>=0.35,<1",
 ]
 
 [project.optional-dependencies]
-embeddings = ["sentence-transformers>=5.1,<6"]
-ocr = ["pytesseract>=0.3.13,<1", "Pillow>=11.3,<12"]
+ocr = ["pytesseract>=0.3.13,<1", "Pillow>=11.3,<12", "pillow-heif>=1,<2"]
 dev = [
   "aiosqlite>=0.21,<1",
   "mypy>=1.17,<2",
@@ -80,8 +82,12 @@ plugins = ["pydantic.mypy"]
 exclude = ["alembic"]
 
 [[tool.mypy.overrides]]
-module = ["celery.*", "fitz.*", "googleapiclient.*", "PIL.*", "pinecone.*", "sentence_transformers.*", "pytesseract.*"]
+module = ["celery.*", "lxml.*", "xlrd.*", "fitz.*", "pymupdf.*", "pillow_heif.*", "googleapiclient.*", "PIL.*", "pinecone.*", "pytesseract.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["pymupdf.*"]
+follow_imports = "skip"
 
 [tool.coverage.run]
 branch = true

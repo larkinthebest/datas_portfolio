@@ -21,6 +21,7 @@ jobs:
     env:
       DATABASE_URL: postgresql+asyncpg://ragbot:ragbot@localhost:5432/ragbot
       API_KEY: test-key
+      TEST_POSTGRES_URL: postgresql+asyncpg://ragbot:ragbot@localhost:5432/ragbot
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

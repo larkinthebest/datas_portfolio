@@ -90,7 +90,8 @@ async def test_native_google_sheet_uses_export_media(monkeypatch: pytest.MonkeyP
             assert chunksize == 4 * 1024 * 1024
             output.write(b"exported-sheet")
 
-        def next_chunk(self) -> tuple[None, bool]:
+        def next_chunk(self, *, num_retries: int = 0) -> tuple[None, bool]:
+            assert num_retries == 3
             return None, True
 
     monkeypatch.setattr("app.integrations.google_drive.MediaIoBaseDownload", FakeDownloader)
@@ -112,3 +113,68 @@ async def test_native_google_sheet_uses_export_media(monkeypatch: pytest.MonkeyP
             "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         }
     ]
+
+
+async def test_excluded_folder_subtree_is_never_listed() -> None:
+    from app.integrations.google_drive import FOLDER_MIME
+
+    class Source(GoogleDriveDocumentSource):
+        def _list_children(self, folder_id: str) -> list[dict[str, Any]]:
+            assert folder_id != "excluded"
+            if folder_id == "root":
+                return [
+                    {"id": "excluded", "name": "Excluded", "mimeType": FOLDER_MIME},
+                    {"id": "allowed", "name": "Allowed", "mimeType": FOLDER_MIME},
+                ]
+            return [{"id": "doc", "name": "ok.txt", "mimeType": "text/plain"}]
+
+    source = Source(None, root_folder_id="root", excluded_folder_ids=["excluded"])
+    docs = [doc async for doc in source.list_documents()]
+    assert [(doc.source_id, doc.folder_path) for doc in docs] == [("doc", "Allowed")]
+
+
+async def test_excluded_descendant_rejected_by_metadata_and_changes() -> None:
+    from app.integrations.google_drive import FOLDER_MIME
+
+    items = {
+        "child": {"id": "child", "name": "Nested", "parents": ["excluded"], "mimeType": FOLDER_MIME},
+        "doc": {"id": "doc", "name": "secret.txt", "parents": ["child"], "mimeType": "text/plain"},
+        "ok": {"id": "ok", "name": "ok.txt", "parents": ["root"], "mimeType": "text/plain"},
+    }
+
+    class Request:
+        def __init__(self, item: dict[str, Any]) -> None:
+            self.item = item
+
+        def execute(self, **kwargs: Any) -> dict[str, Any]:
+            return self.item
+
+    class Service:
+        def files(self) -> Any:
+            return self
+
+        def get(self, *, fileId: str, **kwargs: Any) -> Request:
+            assert fileId != "excluded"
+            return Request(items[fileId])
+
+    class Source(GoogleDriveDocumentSource):
+        def _list_changes(self, page_token: str) -> dict[str, Any]:
+            return {"newStartPageToken": "next", "changes": [
+                {"fileId": key, "file": items[key]} for key in ("doc", "ok")
+            ]}
+
+    source = Source(Service(), root_folder_id="root", excluded_folder_ids=["excluded"])
+    with pytest.raises(ValueError, match="outside"):
+        await source.get_metadata("doc")
+    changes, token = await source.get_changes("start")
+    assert token == "next"
+    assert changes[0].removed and changes[0].document is None
+    assert not changes[1].removed and changes[1].document is not None
+
+
+def test_drive_exclusion_config_accepts_csv() -> None:
+    from app.core.config import Settings
+
+    assert Settings(google_drive_excluded_folder_ids="one, two").google_drive_excluded_folder_ids == ["one", "two"]
+    with pytest.raises(ConfigurationError, match="root folder"):
+        GoogleDriveDocumentSource(None, root_folder_id="root", excluded_folder_ids=["root"])

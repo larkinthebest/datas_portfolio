@@ -1,6 +1,8 @@
 .git
 .env
 .venv
+.backups
+docs/audits
 __pycache__
 *.pyc
 .pytest_cache
@@ -13,4 +15,3 @@ secrets
 tests
 .codebase-memory
 *.sqlite3
-

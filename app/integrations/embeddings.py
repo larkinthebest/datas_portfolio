@@ -5,12 +5,14 @@ import hashlib
 import json
 import math
 import sqlite3
+from contextlib import closing
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 import httpx
 
 from app.core.config import Settings
+from app.core.exceptions import ConfigurationError
 
 
 class EmbeddingProvider(Protocol):
@@ -26,131 +28,183 @@ class EmbeddingCache:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        with sqlite3.connect(path) as connection:
+        with closing(sqlite3.connect(path, timeout=30)) as connection, connection:
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS embeddings (cache_key TEXT PRIMARY KEY, vector TEXT NOT NULL)"
             )
 
+    def get_many(self, keys: list[str]) -> dict[str, list[float]]:
+        result: dict[str, list[float]] = {}
+        with closing(sqlite3.connect(self.path, timeout=30)) as connection:
+            for start in range(0, len(keys), 256):
+                batch = keys[start : start + 256]
+                placeholders = ",".join("?" for _ in batch)
+                for key, value in connection.execute(
+                    f"SELECT cache_key, vector FROM embeddings WHERE cache_key IN ({placeholders})",  # noqa: S608
+                    batch,
+                ):
+                    result[key] = json.loads(value)
+        return result
+
+    def put_many(self, values: dict[str, list[float]]) -> None:
+        with closing(sqlite3.connect(self.path, timeout=30)) as connection, connection:
+            connection.executemany(
+                "INSERT OR REPLACE INTO embeddings(cache_key, vector) VALUES (?, ?)",
+                (
+                    (key, json.dumps(vector, separators=(",", ":")))
+                    for key, vector in values.items()
+                ),
+            )
+
     def get(self, key: str) -> list[float] | None:
-        with sqlite3.connect(self.path) as connection:
-            row = connection.execute(
-                "SELECT vector FROM embeddings WHERE cache_key = ?", (key,)
-            ).fetchone()
-        return json.loads(row[0]) if row else None
+        return self.get_many([key]).get(key)
 
     def put(self, key: str, vector: list[float]) -> None:
-        with sqlite3.connect(self.path) as connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO embeddings(cache_key, vector) VALUES (?, ?)",
-                (key, json.dumps(vector, separators=(",", ":"))),
-            )
-            connection.commit()
+        self.put_many({key: vector})
 
 
-class LocalQwenEmbeddingProvider:
+class OpenAIEmbeddingProvider:
+    """OpenAI embeddings with token-aware batches, persistent cache and bounded retries."""
+
+    url = "https://api.openai.com/v1/embeddings"
+    input_policy = "cl100k_base:no-prefix:v1"
+
     def __init__(
         self,
         *,
-        model_name: str = "Qwen/Qwen3-Embedding-0.6B",
+        api_key: str,
+        model: str = "text-embedding-3-large",
         dimension: int = 1024,
-        device: str = "cpu",
-        batch_size: int = 16,
-        max_length: int = 8192,
-        query_instruction: str = (
-            "Instruct: Retrieve German financial evidence for the Russian accounting question\nQuery: "
-        ),
+        batch_size: int = 64,
         cache: EmbeddingCache | None = None,
     ) -> None:
-        self.model_name = model_name
-        self._dimension = dimension
-        self.device = device
-        self.batch_size = batch_size
-        self.max_length = max_length
-        self.query_instruction = query_instruction
-        self.cache = cache
-        self._model: Any | None = None
+        if not api_key.strip():
+            raise ConfigurationError("Set OPENAI_API_KEY in .env before using OpenAI embeddings")
+        if model != "text-embedding-3-large" or not 1 <= dimension <= 3072:
+            raise ConfigurationError("Expected text-embedding-3-large with 1..3072 dimensions")
+        if not 1 <= batch_size <= 2048:
+            raise ValueError("Embedding batch size must be between 1 and 2048")
+        self.api_key, self.model, self._dimension = api_key, model, dimension
+        self.batch_size, self.cache = batch_size, cache
+        self._client: httpx.AsyncClient | None = None
+        self._lock = asyncio.Lock()
 
     @property
     def dimension(self) -> int:
         return self._dimension
 
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return await self._embed(texts, kind="document")
-
     async def embed_query(self, text: str) -> list[float]:
-        return (await self._embed([self.query_instruction + text], kind="query"))[0]
+        return (await self.embed_documents([text]))[0]
 
-    async def _embed(self, texts: list[str], *, kind: str) -> list[list[float]]:
-        keys = [self._cache_key(text, kind) for text in texts]
-        result: list[list[float] | None] = [
-            self.cache.get(key) if self.cache else None for key in keys
-        ]
-        missing_indexes = [index for index, vector in enumerate(result) if vector is None]
-        if missing_indexes:
-            missing_texts = [texts[index] for index in missing_indexes]
-            vectors = await asyncio.to_thread(self._encode, missing_texts)
-            for index, vector in zip(missing_indexes, vectors, strict=True):
-                result[index] = vector
+    def _cache_key(self, text: str) -> str:
+        material = f"openai:{self.model}:{self.dimension}:{self.input_policy}:{text}"
+        return hashlib.sha256(material.encode()).hexdigest()
+
+    def _batches(self, texts: list[str]) -> list[list[str]]:
+        import tiktoken
+
+        encoding = tiktoken.get_encoding("cl100k_base")
+        batches: list[list[str]] = []
+        batch: list[str] = []
+        tokens = 0
+        for text in texts:
+            size = len(encoding.encode(text, disallowed_special=()))
+            if not text.strip() or not 1 <= size <= 8191:
+                raise ValueError(
+                    "Embedding input must contain 1..8191 tokens; split the source chunk"
+                )
+            if batch and (len(batch) >= self.batch_size or tokens + size > 250000):
+                batches.append(batch)
+                batch, tokens = [], 0
+            batch.append(text)
+            tokens += size
+        if batch:
+            batches.append(batch)
+        return batches
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        async with self._lock:
+            keys = [self._cache_key(text) for text in texts]
+            cached = await asyncio.to_thread(self.cache.get_many, keys) if self.cache else {}
+            missing = {
+                key: value for key, value in zip(keys, texts, strict=True) if key not in cached
+            }
+            batches = await asyncio.to_thread(self._batches, list(missing.values()))
+            for batch in batches:
+                vectors = await self._request(batch)
+                updates = {
+                    self._cache_key(value): vector
+                    for value, vector in zip(batch, vectors, strict=True)
+                }
                 if self.cache:
-                    self.cache.put(keys[index], vector)
-        return [vector for vector in result if vector is not None]
-
-    def _encode(self, texts: list[str]) -> list[list[float]]:
-        if self._model is None:
-            try:
-                from sentence_transformers import SentenceTransformer
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Install the embeddings extra: pip install -e '.[embeddings]'"
-                ) from exc
-            self._model = SentenceTransformer(self.model_name, device=self.device)
-            self._model.max_seq_length = self.max_length
-        array = self._model.encode(
-            texts,
-            batch_size=self.batch_size,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-            truncate_dim=self._dimension,
-        )
-        vectors = [[float(item) for item in vector] for vector in array]
-        if any(len(vector) != self._dimension for vector in vectors):
-            raise ValueError("Embedding model returned an unexpected dimension")
-        return vectors
-
-    def _cache_key(self, text: str, kind: str) -> str:
-        material = f"{self.model_name}:{self._dimension}:{kind}:{text}".encode()
-        return hashlib.sha256(material).hexdigest()
-
-
-class HTTPEmbeddingProvider:
-    def __init__(self, url: str, *, model: str, dimension: int, api_key: str = "") -> None:
-        self.url = url
-        self.model = model
-        self._dimension = dimension
-        self.api_key = api_key
-
-    @property
-    def dimension(self) -> int:
-        return self._dimension
-
-    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        return await self._request(texts)
-
-    async def embed_query(self, text: str) -> list[float]:
-        return (await self._request([text]))[0]
+                    await asyncio.to_thread(self.cache.put_many, updates)
+                cached.update(updates)
+            return [cached[key] for key in keys]
 
     async def _request(self, texts: list[str]) -> list[list[float]]:
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(
-                self.url, json={"model": self.model, "input": texts}, headers=headers
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(30, connect=10))
+        async with asyncio.timeout(120):
+            for attempt in range(3):
+                try:
+                    response = await self._client.post(
+                        self.url,
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                        json={
+                            "model": self.model,
+                            "dimensions": self.dimension,
+                            "encoding_format": "float",
+                            "input": texts,
+                        },
+                    )
+                except httpx.RequestError as exc:
+                    if attempt == 2:
+                        raise RuntimeError(
+                            "OpenAI embeddings connection failed after 3 attempts"
+                        ) from exc
+                    await asyncio.sleep(0.5 * 2**attempt)
+                    continue
+                if response.is_success:
+                    break
+                if response.status_code not in {429, 500, 502, 503, 504} or attempt == 2:
+                    raise RuntimeError(
+                        f"OpenAI embeddings returned HTTP {response.status_code}; check API key, quota and service status"
+                    )
+                try:
+                    delay = min(20.0, max(0.5, float(response.headers.get("retry-after", "1"))))
+                except ValueError:
+                    delay = 0.5 * 2**attempt
+                await asyncio.sleep(delay)
+        payload = response.json()
+        if payload.get("model") != self.model:
+            raise ValueError("OpenAI returned an unexpected embedding model")
+        data = payload.get("data", [])
+        if len(data) != len(texts) or sorted(item.get("index", -1) for item in data) != list(
+            range(len(texts))
+        ):
+            raise ValueError("OpenAI must return exactly one indexed vector per input")
+        vectors = [item["embedding"] for item in sorted(data, key=lambda item: item["index"])]
+        if any(
+            not isinstance(vector, list)
+            or len(vector) != self.dimension
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                for value in vector
             )
-            response.raise_for_status()
-        vectors = [item["embedding"] for item in response.json()["data"]]
-        if any(len(vector) != self.dimension for vector in vectors):
-            raise ValueError("HTTP embedding dimension mismatch")
-        return vectors
+            for vector in vectors
+        ):
+            raise ValueError("OpenAI embedding dimension or numeric value mismatch")
+        return [[float(value) for value in vector] for vector in vectors]
+
+    async def close(self) -> None:
+        if self._client:
+            await self._client.aclose()
+            self._client = None
 
 
 class FakeEmbeddingProvider:
@@ -175,20 +229,28 @@ class FakeEmbeddingProvider:
 
 
 def create_embedding_provider(settings: Settings) -> EmbeddingProvider:
-    if settings.embedding_provider == "http":
-        return HTTPEmbeddingProvider(
-            settings.embedding_http_url,
-            model=settings.embedding_model,
-            dimension=settings.embedding_dimension,
-            api_key=settings.embedding_http_api_key.get_secret_value(),
-        )
     if settings.embedding_provider == "fake":
         return FakeEmbeddingProvider(settings.embedding_dimension)
-    return LocalQwenEmbeddingProvider(
-        model_name=settings.embedding_model,
+    if not settings.ai_external_processing_enabled:
+        raise ConfigurationError("OpenAI embeddings require AI_EXTERNAL_PROCESSING_ENABLED=true")
+    return OpenAIEmbeddingProvider(
+        api_key=settings.openai_api_key.get_secret_value(),
+        model=settings.embedding_model,
         dimension=settings.embedding_dimension,
-        device=settings.embedding_device,
         batch_size=settings.embedding_batch_size,
-        max_length=settings.embedding_max_length,
-        cache=EmbeddingCache(Path(settings.cache_dir) / "embeddings.sqlite3"),
+        cache=EmbeddingCache(settings.cache_dir / "openai-embeddings.sqlite3"),
+    )
+
+
+def provider_signature(provider: EmbeddingProvider, model: str) -> str:
+    from app.services.fingerprint import fingerprint
+
+    return fingerprint(
+        {
+            "provider": type(provider).__name__,
+            "model": model,
+            "dimension": provider.dimension,
+            "endpoint": getattr(provider, "url", None),
+            "input_policy": getattr(provider, "input_policy", None),
+        }
     )

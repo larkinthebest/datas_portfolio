@@ -1,8 +1,10 @@
 x-app-environment: &app-environment
+  PYTHONPATH: /app
   INTERNAL_API_URL: http://api:8000
   POSTGRES_HOST: postgres
   POSTGRES_PORT: 5432
   REDIS_URL: redis://redis:6379/0
+  CACHE_DIR: /home/app/.cache/ragbot
   GOOGLE_SERVICE_ACCOUNT_FILE: /run/secrets/google-service-account.json
   GOOGLE_OAUTH_CLIENT_FILE: /run/secrets/google-oauth-client.json
   GOOGLE_OAUTH_TOKEN_FILE: /run/secrets/google-oauth-token.json
@@ -48,7 +50,7 @@ services:
   api:
     build:
       context: .
-      target: embeddings
+      target: runtime
     env_file: ${ENV_FILE:-.env}
     environment: *app-environment
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -60,7 +62,7 @@ services:
         condition: service_healthy
     volumes:
       - ./credentials:/run/secrets:ro
-      - model_cache:/home/app/.cache
+      - embedding_cache:/home/app/.cache
   bot:
     build:
       context: .
@@ -76,10 +78,10 @@ services:
   worker:
     build:
       context: .
-      target: embeddings
+      target: runtime
     env_file: ${ENV_FILE:-.env}
     environment: *app-environment
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "--loglevel=INFO"]
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "--loglevel=INFO", "--queues=celery", "--concurrency=1", "--prefetch-multiplier=1"]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -88,7 +90,7 @@ services:
     volumes:
       - ./credentials:/run/secrets:ro
       - ./credentials/google-oauth-token.json:/run/secrets/google-oauth-token.json
-      - model_cache:/home/app/.cache
+      - embedding_cache:/home/app/.cache
   ocr-worker:
     profiles: ["ocr"]
     build:
@@ -96,16 +98,35 @@ services:
       target: ocr
     env_file: ${ENV_FILE:-.env}
     environment: *app-environment
-    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "--loglevel=INFO", "--queues=ocr"]
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "worker", "--loglevel=INFO", "--queues=ocr", "--concurrency=1", "--prefetch-multiplier=1"]
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     volumes:
       - ./credentials:/run/secrets:ro
       - ./credentials/google-oauth-token.json:/run/secrets/google-oauth-token.json
-      - model_cache:/home/app/.cache
+      - embedding_cache:/home/app/.cache
+
+  scheduler:
+    profiles: ["scheduler"]
+    build:
+      context: .
+      target: runtime
+    env_file: ${ENV_FILE:-.env}
+    environment: *app-environment
+    command: ["celery", "-A", "app.tasks.celery_app:celery_app", "beat", "--loglevel=INFO", "--schedule=/home/app/.cache/celerybeat"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    volumes:
+      - scheduler_state:/home/app/.cache
 
 volumes:
+  scheduler_state:
   postgres_data:
   redis_data:
-  model_cache:
+  embedding_cache:

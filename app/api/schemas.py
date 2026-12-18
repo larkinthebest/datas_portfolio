@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from app.rag.filters import RetrievalFilters
+
 
 class SyncRequest(BaseModel):
+    data_source_id: UUID | None = None
+    ocr: bool = False
     tenant_id: UUID
     full: bool = False
     dry_run: bool = True
@@ -18,9 +21,10 @@ class SyncRequest(BaseModel):
 class SearchRequest(BaseModel):
     tenant_id: UUID
     query: str = Field(min_length=2, max_length=2000)
-    filters: dict[str, Any] = Field(default_factory=dict)
+    filters: RetrievalFilters = Field(default_factory=RetrievalFilters)
 
 
 class AskRequest(BaseModel):
+    filters: RetrievalFilters = Field(default_factory=RetrievalFilters)
     tenant_id: UUID
     query: str = Field(min_length=2, max_length=2000)

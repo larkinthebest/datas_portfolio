@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import asyncio
-import html
 from typing import Any
+from uuid import UUID
 
 import httpx
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import ErrorEvent, Message
 
 from app.core.config import Settings, get_settings
 
@@ -28,6 +28,28 @@ HELP = """Команды:
 /health — состояние API"""
 
 
+def split_text(text: str, limit: int = 3500) -> list[str]:
+    """Bound UTF-16 units, including emoji; plain text avoids broken HTML entities."""
+    parts: list[str] = []
+    current: list[str] = []
+    units = 0
+    for character in text:
+        size = 2 if ord(character) > 0xFFFF else 1
+        if units + size > limit:
+            parts.append("".join(current))
+            current, units = [], 0
+        current.append(character)
+        units += size
+    if current:
+        parts.append("".join(current))
+    return parts or ["Нет данных."]
+
+
+async def send_text(message: Message, text: str) -> None:
+    for part in split_text(text):
+        await message.answer(part, parse_mode=None)
+
+
 def create_dispatcher(settings: Settings) -> Dispatcher:
     dispatcher = Dispatcher()
     router = Router()
@@ -42,7 +64,7 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
 
     async def api(method: str, path: str, *, json: dict[str, object] | None = None) -> Any:
         headers = {"X-API-Key": settings.api_key.get_secret_value()}
-        async with httpx.AsyncClient(base_url=settings.internal_api_url, timeout=60) as client:
+        async with httpx.AsyncClient(base_url=settings.internal_api_url, timeout=90) as client:
             response = await client.request(method, path, json=json, headers=headers)
             response.raise_for_status()
             return response.json()
@@ -74,13 +96,28 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
             await message.answer("API временно недоступен. Попробуйте ещё раз через минуту.")
             return
         sources = "\n\n".join(
-            f"📄 {html.escape(source['file_name'])}\n"
-            f"Страница: {source.get('page') or '—'}\n"
-            f"„{html.escape(source['quote'])}“"
+            f"📄 {source['file_name']}\n"
+            f"Страница: {source.get('page') or '—'}; лист: {source.get('sheet') or '—'}; строка: {source.get('row') or '—'}\n"
+            f"„{source['quote']}“\n{source.get('drive_url') or ''}"
             for source in result.get("sources", [])
         )
-        body = html.escape(result.get("answer", "Недостаточно данных."))
-        await message.answer(f"{body}\n\nИсточники:\n{sources or 'Не найдены'}")
+        notes = "\n".join(result.get("warnings", []) + result.get("missing_information", []))
+        await send_text(message, f"{result.get('answer', 'Недостаточно данных.')}\n\n"
+            f"Уверенность: {result.get('confidence', 0):.0%}\n{notes}\n\nИсточники:\n{sources or 'Не найдены'}")
+
+    @router.errors()
+    async def api_error(event: ErrorEvent) -> bool:
+        if not isinstance(event.exception, (httpx.HTTPError, ValueError)):
+            return False
+        message = event.update.message
+        if message is not None:
+            error = event.exception
+            code = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+            text = "Проверьте параметры команды или запроса." if code == 422 or isinstance(error, ValueError) else (
+                "Нет доступа к запрошенным данным." if code in {401, 403} else
+                "Запись не найдена." if code == 404 else "API временно недоступен. Повторите запрос позже.")
+            await message.answer(text)
+        return True
 
     @router.message(Command("whoami"))
     async def whoami_handler(message: Message) -> None:
@@ -152,10 +189,10 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
             return
         result = await api("POST", "/api/v1/search", json={"tenant_id": tenant_id, "query": query})
         lines = [
-            f"{index}. {html.escape(hit['metadata'].get('file_name', hit['chunk_id']))}"
+            f"{index}. {hit['metadata'].get('file_name', hit['chunk_id'])}"
             for index, hit in enumerate(result.get("hits", []), start=1)
         ]
-        await message.answer("Найдено:\n" + ("\n".join(lines) or "Ничего"))
+        await send_text(message, "Найдено:\n" + ("\n".join(lines) or "Ничего") + "\n" + "\n".join(result.get("warnings", [])))
 
     @router.message(Command("documents", "transactions", "audit"))
     async def list_handler(message: Message) -> None:
@@ -169,23 +206,28 @@ def create_dispatcher(settings: Settings) -> Dispatcher:
         if tenant_id is None:
             return
         result = await api("GET", f"/api/v1/{command}?tenant_id={tenant_id}&limit=20")
-        await message.answer(html.escape(str(result)[:3500]))
+        await send_text(message, str(result))
 
-    @router.message(
-        Command(
-            "document",
-            "unmatched",
-            "conflicts",
-            "calculations",
-            "sync_status",
-        )
-    )
-    async def command_placeholder(message: Message) -> None:
+    @router.message(Command("document", "unmatched", "conflicts", "calculations", "sync_status"))
+    async def detail_command(message: Message) -> None:
         if not allowed(message):
             return
-        await message.answer(
-            "Укажите параметры команды; подробности доступны через /help и API docs."
-        )
+        tenant_id = await require_tenant(message)
+        if tenant_id is None:
+            return
+        command, _, argument = (message.text or "").partition(" ")
+        command = command.lstrip("/").split("@")[0]
+        if command in {"document", "sync_status"}:
+            if not argument.strip():
+                await message.answer(f"Укажите UUID после /{command}.")
+                return
+            identifier = str(UUID(argument.strip()))
+            path = f"/api/v1/documents/{identifier}?tenant_id={tenant_id}" if command == "document" else f"/api/v1/sync/{identifier}"
+        elif command in {"unmatched", "conflicts"}:
+            path = f"/api/v1/reconciliation/{command}?tenant_id={tenant_id}"
+        else:
+            path = "/api/v1/calculations"
+        await send_text(message, str(await api("GET", path)))
 
     @router.message(F.text)
     async def plain_question(message: Message) -> None:

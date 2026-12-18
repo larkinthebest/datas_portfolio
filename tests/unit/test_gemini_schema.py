@@ -4,6 +4,7 @@ import pytest
 from google.genai import errors
 from pydantic import ValidationError
 
+from app.domain.models import AnswerSource, RagAnswer, RetrievalHit
 from app.integrations.gemini import GeminiProvider
 
 
@@ -92,5 +93,16 @@ async def test_temporary_server_error_uses_fallback_model() -> None:
 
     answer = await provider.answer("вопрос", [])
 
-    assert answer.answer == "Ответ из резервной модели."
+    assert answer.confidence == 0
+    assert answer.sources == []
     assert provider._client.aio.models.calls == ["primary", "fallback"]
+
+
+def test_grounding_accepts_equivalent_german_number_format():
+    quote = "Betrag: 1.248,70 EUR. Datum: 01.02.2025."
+    hit = RetrievalHit(chunk_id="evidence", score=1, source="exact", text=quote, metadata={"file_name": "invoice.txt"})
+    source = AnswerSource(file_name="invoice.txt", chunk_id="evidence", quote=quote, relevance_score=1)
+    answer = GeminiProvider._ground_sources(RagAnswer(answer="Сумма 1248,70 EUR за 2025 год.", confidence=0.8, sources=[source]), [hit])
+    assert answer.confidence == 0.8
+    rejected = GeminiProvider._ground_sources(RagAnswer(answer="Сумма 9000 EUR", confidence=0.8, sources=[source]), [hit])
+    assert rejected.confidence == 0

@@ -7,7 +7,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from app.domain.models import BankTransaction, DocumentChunk, ParsedDocument
 from app.parsers.spreadsheet import SpreadsheetParser
 
-CHUNKER_VERSION = "document_aware_chunker:v1"
+CHUNKER_VERSION = "document_aware_chunker:v2"
 
 
 def stable_chunk_id(
@@ -23,7 +23,7 @@ def stable_chunk_id(
 
 class DocumentChunker:
     def __init__(self, *, target_words: int = 500, overlap_words: int = 50, max_chunks: int = 2000):
-        if overlap_words >= target_words:
+        if target_words < 1 or overlap_words < 0 or max_chunks < 1 or overlap_words >= target_words:
             raise ValueError("overlap_words must be smaller than target_words")
         self.target_words = target_words
         self.overlap_words = overlap_words
@@ -51,7 +51,10 @@ class DocumentChunker:
             )
         raw_chunks: list[tuple[str, int | None, str | None, int | None]] = []
         for text, page, sheet, row in anchored_texts:
-            raw_chunks.extend((part, page, sheet, row) for part in self._split(text))
+            for part in self._split(text):
+                if len(raw_chunks) >= self.max_chunks:
+                    raise ValueError(f"Document exceeds maximum of {self.max_chunks} chunks")
+                raw_chunks.append((part, page, sheet, row))
         if len(raw_chunks) > self.max_chunks:
             raise ValueError(f"Document exceeds maximum of {self.max_chunks} chunks")
         return [
@@ -62,7 +65,7 @@ class DocumentChunker:
                 document_id=document_id,
                 document_version=document_version,
                 parser_version=document.parser_version,
-                page=page,
+                page=None if document.parser_version.startswith(("docx_parser", "legacy_word_parser")) else page,
                 sheet=sheet,
                 row=row,
             )
@@ -81,6 +84,8 @@ class DocumentChunker:
     ) -> list[DocumentChunk]:
         result: list[DocumentChunk] = []
         for index, transaction in enumerate(transactions):
+            if index >= self.max_chunks:
+                raise ValueError("Transaction chunk limit exceeded")
             text = (
                 f"{statement_header}\n"
                 f"Buchungsdatum: {transaction.booking_date.isoformat()}\n"

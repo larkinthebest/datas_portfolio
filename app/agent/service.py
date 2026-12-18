@@ -59,10 +59,11 @@ class BoundedToolExecutor:
 
 def detect_intent(query: str) -> str:
     normalized = query.casefold()
+    if any(value in normalized for value in ("сколько", "итого", "сумм")) and any(
+        value in normalized for value in ("расход", "доход", "плат", "потрат", "поступл", "аренд", "отоплен", "кредит", "процент", "страхов", "операц", "транзакц")):
+        return "financial_summary"
     if any(value in normalized for value in ("end-to-end", "операц", "транзакц")):
         return "transaction_search"
-    if any(value in normalized for value in ("сколько", "итого", "сумм")):
-        return "financial_summary"
     if any(value in normalized for value in ("свер", "reconciliation", "несопостав")):
         return "reconciliation"
     if any(value in normalized for value in ("закон", "правил", "налогов")):

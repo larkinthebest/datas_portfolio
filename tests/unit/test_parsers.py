@@ -7,6 +7,7 @@ from openpyxl import Workbook
 from app.domain.models import ProcessingStatus
 from app.parsers.pdf import PdfParser
 from app.parsers.spreadsheet import SpreadsheetParser
+from app.parsers.text import TextParser
 
 
 def _pdf_bytes(text: str | None) -> bytes:
@@ -50,3 +51,33 @@ async def test_spreadsheet_preserves_rows_and_headers() -> None:
     assert parsed.rows[0].sheet_name == "Kosten 2025"
     assert parsed.rows[0].column_headers == ["Kostenart", "Betrag"]
     assert "Grundsteuer" in parsed.normalized_text
+
+
+async def test_blank_trailing_page_does_not_block_digital_pdf():
+    with fitz.open() as document:
+        document.new_page().insert_text((72, 72), "Digital evidence with enough readable text")
+        document.new_page()
+        parsed = await PdfParser(min_text_chars=10).parse(document.tobytes(), file_name="blank-end.pdf")
+    assert parsed.status == ProcessingStatus.READY
+    assert len(parsed.pages) == 2
+    assert parsed.pages[1].is_blank
+
+
+async def test_csv_keeps_first_row_and_cp1252_characters():
+    parsed = await TextParser().parse("Müller;100,00 EUR\nSchröder;200,00 EUR".encode("cp1252"), file_name="bank.csv")
+    assert parsed.rows[0].row_number == 1
+    assert parsed.rows[0].values == ["Müller", "100,00 EUR"]
+    assert parsed.rows[1].values == ["Schröder", "200,00 EUR"]
+    assert parsed.warnings
+
+
+async def test_one_row_spreadsheet_is_retained():
+    workbook = Workbook()
+    workbook.active.append(["Müller", "Berlin"])
+    output = BytesIO()
+    workbook.save(output)
+    workbook.close()
+    parsed = await SpreadsheetParser().parse(output.getvalue(), file_name="single.xlsx")
+    assert parsed.status == ProcessingStatus.READY
+    assert parsed.rows[0].row_number == 1
+    assert parsed.rows[0].values == ["Müller", "Berlin"]

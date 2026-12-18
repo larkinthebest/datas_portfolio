@@ -72,6 +72,8 @@ class ParsedMoney(BaseModel):
 
 
 class ParsedPage(BaseModel):
+    is_blank: bool = False
+    requires_image_ocr: bool = False
     page_number: int = Field(ge=1)
     text: str
     tables: list[list[list[str]]] = Field(default_factory=list)

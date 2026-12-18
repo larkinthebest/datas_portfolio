@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import threading
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials as OAuthCredentials
 from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore[import-untyped]
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 
 from app.core.exceptions import ConfigurationError
@@ -51,15 +53,60 @@ class DocumentSource(Protocol):
 
 
 class GoogleDriveDocumentSource:
-    def __init__(self, service: Any, *, root_folder_id: str) -> None:
+    def __init__(self, service: Any, *, root_folder_id: str, excluded_folder_ids: list[str] | None = None) -> None:
         if not root_folder_id:
             raise ConfigurationError("GOOGLE_DRIVE_ROOT_FOLDER_ID is required")
         self.service = service
         self.root_folder_id = root_folder_id
+        self.excluded_folder_ids = frozenset(excluded_folder_ids or [])
+        if root_folder_id in self.excluded_folder_ids:
+            raise ConfigurationError("The root folder cannot be excluded")
+        self.max_download_bytes = 100 * 1024 * 1024
+        self._io_lock = threading.RLock()
+        self._folder_cache: dict[str, str | None] = {root_folder_id: "."}
+        self.rescan_required = False
+
+    def _locked(self, function: Any, *args: Any) -> Any:
+        with self._io_lock:
+            return function(*args)
+
+    def _folder_path(self, folder_id: str, visited: set[str] | None = None) -> str | None:
+        if folder_id in self.excluded_folder_ids:
+            return None
+        if folder_id in self._folder_cache:
+            return self._folder_cache[folder_id]
+        visited = (visited or set()) | {folder_id}
+        if len(visited) > 100 or self.service is None:
+            return None
+        try:
+            folder = self.service.files().get(fileId=folder_id, fields="id,name,parents,trashed", supportsAllDrives=True).execute(num_retries=3)
+        except HttpError as exc:
+            if exc.resp.status == 404:
+                return None
+            raise
+        result = None
+        if not folder.get("trashed"):
+            for parent in folder.get("parents", []):
+                if parent in visited:
+                    continue
+                base = self._folder_path(parent, visited)
+                if base is not None:
+                    result = str(PurePosixPath(base) / folder["name"])
+                    break
+        self._folder_cache[folder_id] = result
+        return result
+
+    def _document_path(self, item: dict[str, Any]) -> str | None:
+        for parent in item.get("parents", []):
+            path = self._folder_path(str(parent))
+            if path is not None:
+                return path
+        return None
+
 
     @classmethod
     def from_service_account(
-        cls, credential_file: str, *, root_folder_id: str
+        cls, credential_file: str, *, root_folder_id: str, excluded_folder_ids: list[str] | None = None
     ) -> GoogleDriveDocumentSource:
         credential_path = Path(credential_file).expanduser().resolve()
         if not credential_path.is_file():
@@ -74,7 +121,7 @@ class GoogleDriveDocumentSource:
             str(credential_path), scopes=[DRIVE_SCOPE]
         )
         service = build("drive", "v3", credentials=credentials, cache_discovery=False)
-        return cls(service, root_folder_id=root_folder_id)
+        return cls(service, root_folder_id=root_folder_id, excluded_folder_ids=excluded_folder_ids)
 
     @classmethod
     def from_oauth2(
@@ -83,6 +130,7 @@ class GoogleDriveDocumentSource:
         token_file: str,
         *,
         root_folder_id: str,
+        excluded_folder_ids: list[str] | None = None,
     ) -> GoogleDriveDocumentSource:
         client_path = Path(client_file).expanduser().resolve()
         token_path = Path(token_file).expanduser().resolve()
@@ -115,54 +163,66 @@ class GoogleDriveDocumentSource:
             token_path.write_text(credentials.to_json(), encoding="utf-8")
 
         service = build("drive", "v3", credentials=credentials, cache_discovery=False)
-        return cls(service, root_folder_id=root_folder_id)
+        return cls(service, root_folder_id=root_folder_id, excluded_folder_ids=excluded_folder_ids)
 
     async def list_documents(self, *, limit: int | None = None) -> AsyncIterator[SourceDocument]:
         queue: deque[tuple[str, PurePosixPath]] = deque([(self.root_folder_id, PurePosixPath())])
         yielded = 0
         while queue:
             folder_id, logical_path = queue.popleft()
-            items = await asyncio.to_thread(self._list_children, folder_id)
+            items = await asyncio.to_thread(self._locked, self._list_children, folder_id)
             for item in items:
                 item_path = logical_path / item["name"]
                 if item["mimeType"] == FOLDER_MIME:
-                    queue.append((item["id"], item_path))
+                    if item["id"] not in self.excluded_folder_ids:
+                        queue.append((item["id"], item_path))
                     continue
-                yield self._to_document(item, str(item_path.parent))
+                # Drive permits '/' inside a file name. It is not a folder separator.
+                yield self._to_document(item, str(logical_path))
                 yielded += 1
                 if limit is not None and yielded >= limit:
                     return
 
     async def download(self, document: SourceDocument) -> bytes:
-        return await asyncio.to_thread(self._download, document)
+        return await asyncio.to_thread(self._locked, self._download, document)
 
     async def get_metadata(self, source_id: str) -> SourceDocument:
         item = await asyncio.to_thread(
-            lambda: (
+            self._locked, lambda: (
                 self.service.files()
                 .get(fileId=source_id, fields=self._fields(), supportsAllDrives=True)
-                .execute()
+                .execute(num_retries=3)
             )
         )
-        return self._to_document(item, "")
+        folder_path = await asyncio.to_thread(self._locked, self._document_path, item)
+        if folder_path is None or item.get("trashed"):
+            raise ValueError("File is outside the configured root or deleted")
+        return self._to_document(item, folder_path)
 
     async def get_start_page_token(self) -> str:
         response = await asyncio.to_thread(
-            lambda: self.service.changes().getStartPageToken(supportsAllDrives=True).execute()
+            self._locked, lambda: self.service.changes().getStartPageToken(supportsAllDrives=True).execute(num_retries=3)
         )
         return str(response["startPageToken"])
 
     async def get_changes(self, page_token: str) -> tuple[list[SourceChange], str]:
         changes: list[SourceChange] = []
+        self._folder_cache = {self.root_folder_id: "."}
+        self.rescan_required = False
         current_token: str | None = page_token
         final_token = page_token
         while current_token:
-            response = await asyncio.to_thread(self._list_changes, current_token)
+            response = await asyncio.to_thread(self._locked, self._list_changes, current_token)
             for raw in response.get("changes", []):
                 removed = bool(raw.get("removed", False))
                 item = raw.get("file")
-                document = None if removed or item is None else self._to_document(item, "")
-                changes.append(SourceChange(raw["fileId"], removed, document))
+                if item and item.get("mimeType") == FOLDER_MIME:
+                    self.rescan_required = True
+                    continue
+                removed = removed or bool(item and item.get("trashed"))
+                folder_path = await asyncio.to_thread(self._locked, self._document_path, item) if item and not removed else None
+                document = self._to_document(item, folder_path) if item and folder_path is not None and not removed else None
+                changes.append(SourceChange(raw["fileId"], removed or document is None, document))
             current_token = response.get("nextPageToken")
             final_token = response.get("newStartPageToken", final_token)
         return changes, final_token
@@ -181,7 +241,7 @@ class GoogleDriveDocumentSource:
                     supportsAllDrives=True,
                     includeItemsFromAllDrives=True,
                 )
-                .execute()
+                .execute(num_retries=3)
             )
             result.extend(response.get("files", []))
             page_token = response.get("nextPageToken")
@@ -203,7 +263,9 @@ class GoogleDriveDocumentSource:
         downloader = MediaIoBaseDownload(output, request, chunksize=4 * 1024 * 1024)
         done = False
         while not done:
-            _, done = downloader.next_chunk()
+            _, done = downloader.next_chunk(num_retries=3)
+            if output.tell() > self.max_download_bytes:
+                raise ValueError("Download exceeds configured size limit")
         return output.getvalue()
 
     def _list_changes(self, page_token: str) -> dict[str, Any]:
@@ -216,7 +278,7 @@ class GoogleDriveDocumentSource:
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
             )
-            .execute()
+            .execute(num_retries=3)
         )
         return cast(dict[str, Any], response)
 

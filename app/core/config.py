@@ -6,8 +6,9 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import Field, SecretStr, computed_field, field_validator
+from pydantic import BaseModel, Field, SecretStr, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 
 def _csv_ints(value: str | list[int]) -> list[int]:
@@ -30,6 +31,12 @@ def _csv_strings(value: str | list[str]) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+class APIClient(BaseModel):
+    key: SecretStr
+    tenant_id: UUID
+    role: Literal["admin", "accountant", "viewer"] = "viewer"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", case_sensitive=False, extra="ignore"
@@ -39,6 +46,8 @@ class Settings(BaseSettings):
     app_name: str = "gdrive-rag-accounting-bot"
     log_level: str = "INFO"
     api_key: SecretStr = SecretStr("")
+    api_tenant_id: UUID | None = None
+    api_clients: list[APIClient] = Field(default_factory=list)
     internal_api_url: str = "http://api:8000"
 
     postgres_host: str = "localhost"
@@ -59,6 +68,7 @@ class Settings(BaseSettings):
     google_oauth_client_file: Path = Path("credentials/google-oauth-client.json")
     google_oauth_token_file: Path = Path("credentials/google-oauth-token.json")
     google_drive_root_folder_id: str = ""
+    google_drive_excluded_folder_ids: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = "gemini-2.5-flash"
@@ -74,42 +84,53 @@ class Settings(BaseSettings):
     pinecone_metric: Literal["cosine"] = "cosine"
     pinecone_storage_warning_mb: int = 1500
 
-    embedding_provider: Literal["local_qwen", "http", "fake"] = "local_qwen"
-    embedding_http_url: str = ""
-    embedding_http_api_key: SecretStr = SecretStr("")
-    embedding_model: str = "Qwen/Qwen3-Embedding-0.6B"
-    embedding_device: str = "cpu"
-    embedding_dimension: int = 1024
-    embedding_batch_size: int = 16
-    embedding_max_length: int = 8192
+    embedding_provider: Literal["openai", "fake"] = "openai"
+    openai_api_key: SecretStr = SecretStr("")
+    embedding_model: str = "text-embedding-3-large"
+    embedding_dimension: int = Field(default=1024, ge=1, le=3072)
+    embedding_batch_size: int = Field(default=64, ge=1, le=2048)
     cache_dir: Path = Path(".cache/ragbot")
 
-    chunk_target_tokens: int = 700
-    chunk_overlap_tokens: int = 80
-    max_chunks_per_document: int = 2000
-    top_k_semantic: int = 20
-    top_k_lexical: int = 20
-    top_k_rerank: int = 8
-    min_relevance_score: float = 0.05
+    chunk_target_tokens: int = Field(default=700, ge=70, le=10000)
+    chunk_overlap_tokens: int = Field(default=80, ge=0, le=9999)
+    max_chunks_per_document: int = Field(default=6000, ge=1, le=10000)
+    top_k_semantic: int = Field(default=20, ge=1, le=1000)
+    top_k_lexical: int = Field(default=20, ge=1, le=1000)
+    top_k_rerank: int = Field(default=8, ge=1, le=100)
+    min_relevance_score: float = Field(default=0.05, ge=-1, le=1)
 
     ocr_enabled: bool = False
-    ocr_provider: str = "tesseract"
-    ocr_languages: str = "deu+eng"
-    ocr_min_text_chars: int = 80
-    max_file_size_mb: int = 100
-    sync_poll_interval_seconds: int = 300
+    ocr_provider: Literal["tesseract"] = "tesseract"
+    ocr_languages: str = "deu+eng+rus"
+    ocr_min_text_chars: int = Field(default=80, ge=1, le=10000)
+    ocr_max_image_pixels: int = 40_000_000
+    max_file_size_mb: int = Field(default=100, ge=1, le=1000)
+    sync_concurrency: int = Field(default=2, ge=1, le=8)
+    sync_poll_interval_seconds: int = Field(default=300, ge=30)
+    scheduled_sync_enabled: bool = False
     initial_sync_dry_run: bool = True
 
     agent_max_iterations: int = 4
     agent_max_tool_calls: int = 8
     agent_timeout_seconds: int = 45
 
+    @model_validator(mode="after")
+    def validate_pipeline(self) -> Settings:
+        if self.chunk_overlap_tokens >= self.chunk_target_tokens:
+            raise ValueError("Chunk overlap must be smaller than target size")
+        keys = [client.key.get_secret_value() for client in self.api_clients]
+        if self.api_key.get_secret_value():
+            keys.append(self.api_key.get_secret_value())
+        if len(keys) != len(set(keys)):
+            raise ValueError("Each API key must have exactly one tenant/role binding")
+        return self
+
     @field_validator("telegram_allowed_user_ids", "telegram_admin_user_ids", mode="before")
     @classmethod
     def parse_int_csv(cls, value: str | list[int]) -> list[int]:
         return _csv_ints(value)
 
-    @field_validator("telegram_default_tenant_id", mode="before")
+    @field_validator("telegram_default_tenant_id", "api_tenant_id", mode="before")
     @classmethod
     def parse_optional_uuid(cls, value: UUID | str | None) -> UUID | str | None:
         if isinstance(value, str) and not value.strip():
@@ -123,7 +144,7 @@ class Settings(BaseSettings):
         match = re.search(r"/folders/([A-Za-z0-9_-]+)", value)
         return match.group(1) if match else value
 
-    @field_validator("gemini_fallback_models", mode="before")
+    @field_validator("gemini_fallback_models", "google_drive_excluded_folder_ids", mode="before")
     @classmethod
     def parse_string_csv(cls, value: str | list[str]) -> list[str]:
         return _csv_strings(value)
@@ -133,11 +154,9 @@ class Settings(BaseSettings):
     def sqlalchemy_url(self) -> str:
         if self.database_url:
             return self.database_url
-        password = self.postgres_password.get_secret_value()
-        return (
-            f"postgresql+asyncpg://{self.postgres_user}:{password}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
-        )
+        return URL.create("postgresql+asyncpg", username=self.postgres_user,
+            password=self.postgres_password.get_secret_value(), host=self.postgres_host,
+            port=self.postgres_port, database=self.postgres_db).render_as_string(hide_password=False)
 
     def validate_production(self) -> list[str]:
         errors: list[str] = []
@@ -155,6 +174,8 @@ class Settings(BaseSettings):
                 errors.append(f"Missing required production setting: {name}")
         if self.ai_external_processing_enabled and not self.gemini_api_key.get_secret_value():
             errors.append("GEMINI_API_KEY is required when external AI processing is enabled")
+        if self.embedding_provider == "openai" and not self.openai_api_key.get_secret_value():
+            errors.append("OPENAI_API_KEY is required for OpenAI embeddings")
         return errors
 
 

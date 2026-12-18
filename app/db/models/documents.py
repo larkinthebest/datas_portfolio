@@ -28,6 +28,7 @@ class DataSource(Base, UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     config: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    changes_page_token: Mapped[str | None] = mapped_column(Text)
 
 
 class DriveFolder(Base, UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin):
@@ -77,10 +78,21 @@ class DocumentVersion(Base, UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMix
     sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     text_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     parser_version: Mapped[str] = mapped_column(String(100), nullable=False)
+    processing_fingerprint: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    source_metadata: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+    warnings: Mapped[list[str]] = mapped_column(JSON, default=list)
+    error: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(50), default="pending", index=True)
     original_text: Mapped[str] = mapped_column(Text, default="")
     normalized_text: Mapped[str] = mapped_column(Text, default="")
     ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class VectorCleanup(Base, UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin):
+    __tablename__ = "vector_cleanup"
+    document_id: Mapped[UUID] = mapped_column(ForeignKey("documents.id"), index=True)
+    version_id: Mapped[UUID] = mapped_column(nullable=False)
+    __table_args__ = (UniqueConstraint("tenant_id", "version_id"),)
 
 
 class DocumentPage(Base, UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin):

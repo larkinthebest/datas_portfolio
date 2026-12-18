@@ -1,9 +1,8 @@
-import os
 
 import pytest
 
 from app.core.config import Settings
-from app.integrations.embeddings import LocalQwenEmbeddingProvider
+from app.integrations.embeddings import OpenAIEmbeddingProvider
 from app.integrations.gemini import GeminiProvider
 from app.integrations.google_drive import GoogleDriveDocumentSource
 from app.integrations.pinecone import PineconeVectorStore
@@ -59,16 +58,14 @@ async def test_real_gemini_structured_response() -> None:
 
 
 @pytest.mark.asyncio
-async def test_real_qwen_dimension() -> None:
-    if os.getenv("RUN_QWEN_EXTERNAL") != "true":
-        pytest.skip("Set RUN_QWEN_EXTERNAL=true to download/run the local model")
+async def test_real_openai_dimension() -> None:
     settings = Settings()
-    provider = LocalQwenEmbeddingProvider(
-        model_name=settings.embedding_model,
-        dimension=settings.embedding_dimension,
-        device=settings.embedding_device,
-        batch_size=1,
-        max_length=settings.embedding_max_length,
-    )
-    vector = await provider.embed_query("Welche Heizkosten wurden 2025 bezahlt?")
-    assert len(vector) == settings.embedding_dimension
+    if not settings.openai_api_key.get_secret_value():
+        pytest.skip("OPENAI_API_KEY is not configured")
+    provider = OpenAIEmbeddingProvider(api_key=settings.openai_api_key.get_secret_value(),
+        model=settings.embedding_model, dimension=settings.embedding_dimension)
+    try:
+        vector = await provider.embed_query("Welche Heizkosten wurden 2025 bezahlt?")
+        assert len(vector) == settings.embedding_dimension
+    finally:
+        await provider.close()

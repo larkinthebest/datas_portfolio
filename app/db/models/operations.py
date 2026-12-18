@@ -3,7 +3,16 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, TenantScopedMixin, TimestampMixin, UUIDPrimaryKeyMixin
@@ -17,7 +26,7 @@ class Tenant(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
 class User(Base, UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin):
     __tablename__ = "users"
-    telegram_user_id: Mapped[int | None] = mapped_column(nullable=True, index=True)
+    telegram_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     display_name: Mapped[str | None] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(50), default="active")
     __table_args__ = (UniqueConstraint("tenant_id", "telegram_user_id"),)
@@ -32,6 +41,7 @@ class UserRole(Base, UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin):
 
 class SyncJob(Base, UUIDPrimaryKeyMixin, TenantScopedMixin, TimestampMixin):
     __tablename__ = "sync_jobs"
+    data_source_id: Mapped[UUID | None] = mapped_column(ForeignKey("data_sources.id"), index=True)
     status: Mapped[str] = mapped_column(String(50), default="queued", index=True)
     mode: Mapped[str] = mapped_column(String(50), default="incremental")
     dry_run: Mapped[bool] = mapped_column(default=True)

@@ -34,6 +34,7 @@ class RagService:
                 answer="Недостаточно данных для подтверждённого ответа.",
                 confidence=0,
                 missing_information=["Подходящие документы не найдены"],
+                warnings=getattr(self.retriever, "warnings", []),
             )
         hydrated = await self.chunks.get_many([hit.chunk_id for hit in hits], tenant_id=tenant_id)
         by_id = {hit.chunk_id: hit for hit in hydrated}
@@ -42,4 +43,9 @@ class RagService:
             for hit in hits
             if hit.chunk_id in by_id
         ]
-        return await self.generator.answer(query, evidence)
+        if not evidence:
+            return RagAnswer(answer="Недостаточно актуальных источников для подтверждённого ответа.", confidence=0,
+                             missing_information=["Найденные версии документов недоступны или устарели"])
+        answer = await self.generator.answer(query, evidence)
+        processing_warnings = list(dict.fromkeys(str(hit.metadata["processing_warning"]) for hit in evidence if hit.metadata.get("processing_warning")))
+        return answer.model_copy(update={"warnings": [*answer.warnings, *getattr(self.retriever, "warnings", []), *processing_warnings]})

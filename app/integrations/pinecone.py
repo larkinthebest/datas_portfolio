@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 from typing import Any
+
+from urllib3.exceptions import MaxRetryError, ProtocolError
+from urllib3.exceptions import TimeoutError as TransportTimeoutError
 
 from app.core.exceptions import ConfigurationError, DimensionMismatchError
 from app.domain.models import DocumentChunk, RetrievalHit
@@ -11,6 +16,7 @@ def build_vector_metadata(
     chunk: DocumentChunk,
     *,
     tenant_id: str,
+    document_version_id: str | None = None,
     file_name: str,
     drive_file_id: str,
     folder_path: str,
@@ -21,7 +27,10 @@ def build_vector_metadata(
     metadata: dict[str, str | int | float | bool] = {
         "tenant_id": tenant_id,
         "document_id": str(chunk.document_id),
-        "document_version_id": chunk.document_version,
+        # Deletion is performed with the PostgreSQL DocumentVersion UUID.  A
+        # chunk's document_version is the Drive revision/hash used to make the
+        # stable chunk ID, so it is not interchangeable with that UUID.
+        "document_version_id": document_version_id or chunk.document_version,
         "chunk_id": chunk.chunk_id,
         "file_name": file_name,
         "drive_file_id": drive_file_id,
@@ -32,7 +41,7 @@ def build_vector_metadata(
         "parser_version": chunk.parser_version,
         "chunker_version": chunk.chunker_version,
     }
-    optional = {"page": chunk.page, "sheet": chunk.sheet, **(extra or {})}
+    optional = {"embedding_signature": chunk.metadata.get("embedding_signature"), "page": chunk.page, "sheet": chunk.sheet, "row_from": chunk.row_from, "row_to": chunk.row_to, **(extra or {})}
     metadata.update({key: value for key, value in optional.items() if value is not None})
     return metadata
 
@@ -79,14 +88,36 @@ class PineconeVectorStore:
         index = self._ready_index()
         if any(len(vector) != self.expected_dimension for _, vector, _ in vectors):
             raise DimensionMismatchError("Attempted to upsert a vector with an invalid dimension")
-        await asyncio.to_thread(
-            index.upsert,
-            vectors=[
-                {"id": item_id, "values": vector, "metadata": metadata}
-                for item_id, vector, metadata in vectors
-            ],
-            namespace=self._namespace(tenant_id),
-        )
+        batch: list[dict[str, Any]] = []
+        size = 0
+        for item_id, vector, metadata in vectors:
+            if not all(math.isfinite(value) for value in vector):
+                raise ValueError("Non-finite vector value")
+            record = {"id": item_id, "values": vector, "metadata": metadata}
+            record_size = len(json.dumps(record, ensure_ascii=True).encode()) + 2
+            if record_size > 1_800_000:
+                raise ValueError("A single vector exceeds the request size limit")
+            if batch and (len(batch) >= 200 or size + record_size > 1_800_000):
+                await self._call(index.upsert, vectors=batch, namespace=self._namespace(tenant_id))
+                batch, size = [], 0
+            batch.append(record)
+            size += record_size
+        if batch:
+            await self._call(index.upsert, vectors=batch, namespace=self._namespace(tenant_id))
+
+    @staticmethod
+    async def _call(function: Any, **kwargs: Any) -> Any:
+        for attempt in range(3):
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(function, _request_timeout=30, **kwargs), timeout=60)
+            except Exception as exc:
+                status = getattr(exc, "status", None)
+                cause = exc.reason if isinstance(exc, MaxRetryError) else exc
+                transient = isinstance(cause, (TimeoutError, ConnectionError, TransportTimeoutError, ProtocolError))
+                if attempt == 2 or (status not in {429, 500, 502, 503, 504} and not transient):
+                    raise
+                await asyncio.sleep(0.5 * 2**attempt)
+        raise RuntimeError("Unreachable")
 
     async def query(
         self,
@@ -96,8 +127,10 @@ class PineconeVectorStore:
         top_k: int,
         filters: dict[str, Any] | None = None,
     ) -> list[RetrievalHit]:
+        if self._index is None:
+            await self.validate_dimension()
         index = self._ready_index()
-        response = await asyncio.to_thread(
+        response = await self._call(
             index.query,
             vector=vector,
             top_k=top_k,
@@ -117,7 +150,7 @@ class PineconeVectorStore:
 
     async def delete_version(self, *, tenant_id: str, document_version_id: str) -> None:
         index = self._ready_index()
-        await asyncio.to_thread(
+        await self._call(
             index.delete,
             filter={"tenant_id": tenant_id, "document_version_id": document_version_id},
             namespace=self._namespace(tenant_id),

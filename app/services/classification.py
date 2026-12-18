@@ -16,6 +16,17 @@ _SIGNALS: tuple[tuple[DocumentType, tuple[str, ...]], ...] = (
 
 
 def classify_document(*, file_name: str, folder_path: str, text: str) -> DocumentType:
+    source_path = f"{folder_path}/{file_name}".casefold()
+    # A document's canonical title/path is stronger evidence of its purpose than
+    # incidental clauses in the body (for example, every lease mentions utilities).
+    if any(term in source_path for term in ("heizkostenabrechnung", "betriebskostenabrechnung", "nebenkostenabrechnung")):
+        return DocumentType.UTILITY_BILL
+    if any(term in source_path for term in ("grundriss", "wohnflaeche", "wohnfläche", "teilungserklärung")):
+        return DocumentType.PROPERTY_DOCUMENT
+    if any(term in source_path for term in ("korrespondenz", "anschreiben", "brief")):
+        return DocumentType.CORRESPONDENCE
+    if "mietvertrag" in source_path:
+        return DocumentType.CONTRACT
     haystack = f"{folder_path}/{file_name}\n{text[:10000]}".casefold()
     scored = [
         (sum(signal in haystack for signal in signals), document_type)

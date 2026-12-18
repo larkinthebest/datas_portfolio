@@ -3,10 +3,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from pathlib import Path
+from dataclasses import asdict
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -15,20 +16,23 @@ from app.db.models import DataSource, Document, DocumentChunk, IndexManifestReco
 from app.db.models.documents import DriveFile
 from app.db.session import create_engine, create_session_factory
 from app.integrations.embeddings import (
-    EmbeddingCache,
     EmbeddingProvider,
     FakeEmbeddingProvider,
-    HTTPEmbeddingProvider,
-    LocalQwenEmbeddingProvider,
+    OpenAIEmbeddingProvider,
+    create_embedding_provider,
+    provider_signature,
 )
 from app.integrations.google_drive import GoogleDriveDocumentSource
 from app.integrations.ocr import TesseractOCRProvider
 from app.integrations.pinecone import PineconeVectorStore
 from app.parsers.docx import DocxParser
+from app.parsers.extra import BinaryTextParser, HtmlParser, LegacyWordParser, VideoFileParser
+from app.parsers.image import ImageParser
 from app.parsers.pdf import PdfParser
 from app.parsers.registry import ParserRegistry
 from app.parsers.spreadsheet import SpreadsheetParser
 from app.parsers.text import TextParser
+from app.parsers.xls import LegacySpreadsheetParser
 from app.rag.chunking import CHUNKER_VERSION, DocumentChunker
 from app.services.audit import SQLAlchemyAuditSink
 from app.services.capacity import CapacityEstimator
@@ -54,6 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
     sync = subcommands.add_parser("sync", help="Run a resumable sample or full Drive sync")
     sync.add_argument("--limit", type=int, default=20)
     sync.add_argument("--full", action="store_true")
+    sync.add_argument("--retry-failed", action="store_true", help="Retry stored failed, pending and requires_ocr documents only")
+    sync.add_argument("--tenant-id", type=UUID)
+    sync.add_argument("--data-source-id", type=UUID)
+    sync.add_argument("--ocr", action="store_true")
     sync.add_argument("--commit", action="store_true", help="Write PostgreSQL and Pinecone")
     sync.add_argument("--confirm", action="store_true", help="Confirm non-dry-run external writes")
     sync.add_argument("--page-token", help="Drive Changes API page token for incremental sync")
@@ -101,7 +109,9 @@ async def _dispatch(args: argparse.Namespace, settings: Settings) -> int:
             commit=args.commit,
             confirm=args.confirm,
             page_token=args.page_token,
-            source_ids=args.source_ids,
+            source_ids=args.source_ids, tenant_id=args.tenant_id, data_source_id=args.data_source_id,
+            ocr_enabled=args.ocr or settings.ocr_enabled,
+            retry_failed=args.retry_failed,
         )
     if args.command == "verify-index":
         store = _pinecone(settings)
@@ -173,10 +183,12 @@ def _drive(settings: Settings) -> GoogleDriveDocumentSource:
             str(settings.google_oauth_client_file),
             str(settings.google_oauth_token_file),
             root_folder_id=settings.google_drive_root_folder_id,
+            excluded_folder_ids=settings.google_drive_excluded_folder_ids,
         )
     return GoogleDriveDocumentSource.from_service_account(
         str(settings.google_service_account_file),
         root_folder_id=settings.google_drive_root_folder_id,
+        excluded_folder_ids=settings.google_drive_excluded_folder_ids,
     )
 
 
@@ -211,27 +223,47 @@ async def _sync(
     confirm: bool,
     page_token: str | None = None,
     source_ids: list[str] | None = None,
+    tenant_id: UUID | None = None,
+    data_source_id: UUID | None = None,
+    result: dict[str, Any] | None = None,
+    ocr_enabled: bool | None = None,
+    retry_failed: bool = False,
 ) -> int:
+    if retry_failed and (source_ids or full or page_token or not commit):
+        raise ValueError("--retry-failed requires --commit and cannot be combined with --full, --source-id or --page-token")
     if source_ids and (full or page_token):
         raise ValueError("--source-id cannot be combined with --full or --page-token")
-    if full and (not commit or not confirm):
+    if full and commit and not confirm:
         raise ValueError("Full sync requires both --commit and --confirm")
     if commit and not confirm:
         raise ValueError("External writes require --confirm")
-    if full and settings.initial_sync_dry_run:
+    if full and commit and settings.initial_sync_dry_run:
         raise ValueError("Set INITIAL_SYNC_DRY_RUN=false only after inspecting estimate and sample")
     drive = _drive(settings)
-    ocr = TesseractOCRProvider(languages=settings.ocr_languages) if settings.ocr_enabled else None
+    drive.max_download_bytes = settings.max_file_size_mb * 1024 * 1024
+    use_ocr = settings.ocr_enabled if ocr_enabled is None else ocr_enabled
+    ocr = (
+        TesseractOCRProvider(
+            languages=settings.ocr_languages,
+            max_image_pixels=settings.ocr_max_image_pixels,
+        )
+        if use_ocr
+        else None
+    )
     registry = ParserRegistry(
         [
             PdfParser(
                 min_text_chars=settings.ocr_min_text_chars,
-                ocr_enabled=settings.ocr_enabled,
+                ocr_enabled=use_ocr,
                 ocr_provider=ocr,
             ),
             DocxParser(),
+            LegacyWordParser(),
+            BinaryTextParser(),
+            HtmlParser(),
+            ImageParser(ocr_enabled=use_ocr, ocr_provider=ocr),
             SpreadsheetParser(),
-            TextParser(),
+            TextParser(), LegacySpreadsheetParser(), VideoFileParser(),
         ]
     )
     chunker = DocumentChunker(
@@ -247,100 +279,121 @@ async def _sync(
         embeddings = _embeddings(settings)
         engine = create_engine(settings.sqlalchemy_url)
         factory = create_session_factory(engine)
-        tenant_id, data_source_id = await _bootstrap(factory, settings)
+        tenant_id, data_source_id = await _bootstrap(factory, settings, tenant_id=tenant_id, data_source_id=data_source_id)
         store: IngestionStore = SQLAlchemyIngestionStore(
             factory, data_source_id=data_source_id
         )
         audit = SQLAlchemyAuditSink(factory)
     else:
-        tenant_id = UUID("00000000-0000-0000-0000-000000000001")
+        tenant_id = tenant_id or UUID("00000000-0000-0000-0000-000000000001")
         vector_store = InMemoryVectorStore()
         embeddings = FakeEmbeddingProvider(settings.embedding_dimension)
         store = InMemoryIngestionStore()
         audit = None
     try:
-        service = IngestionService(
-            source=drive,
-            parsers=registry,
-            chunker=chunker,
-            embeddings=embeddings,
-            vector_store=vector_store,
-            store=store,
-            embedding_model=settings.embedding_model,
-            max_file_size_bytes=settings.max_file_size_mb * 1024 * 1024,
-            audit=audit,
-        )
-        if source_ids:
-            requested_ids = list(dict.fromkeys(source_ids))
-            requested = set(requested_ids)
-            documents = {}
-            async for candidate in drive.list_documents():
-                if candidate.source_id in requested:
-                    documents[candidate.source_id] = candidate
-                if len(documents) == len(requested):
-                    break
-            missing = [item for item in requested_ids if item not in documents]
-            if missing:
-                raise ValueError(
-                    "Google Drive files not found under configured root: " + ", ".join(missing)
-                )
-            failures = 0
-            for requested_id in requested_ids:
-                document = documents[requested_id]
-                try:
-                    outcome = await service.process_document(
-                        document, tenant_id=tenant_id, dry_run=not commit
+        async with store.document_lock(tenant_id, f"__sync_source:{data_source_id}"):
+            if retry_failed:
+                async with factory() as session:
+                    source_ids = list((await session.scalars(select(DriveFile.drive_file_id)
+                        .join(Document, Document.drive_file_id == DriveFile.id)
+                        .where(DriveFile.tenant_id == tenant_id, DriveFile.source_id == data_source_id,
+                               DriveFile.deleted.is_(False), Document.status.in_(["failed", "requires_ocr", "pending"]))
+                        .order_by(DriveFile.size.asc().nullslast(), DriveFile.name))).all())
+                if not source_ids:
+                    print("No failed, pending or requires_ocr documents to retry", flush=True)
+                    return 0
+            service = IngestionService(
+                source=drive,
+                parsers=registry,
+                chunker=chunker,
+                embeddings=embeddings,
+                vector_store=vector_store,
+                store=store,
+                embedding_model=settings.embedding_model,
+                max_file_size_bytes=settings.max_file_size_mb * 1024 * 1024,
+                audit=audit, concurrency=settings.sync_concurrency,
+                progress=(lambda counters: result.update(asdict(counters))) if result is not None else
+                    lambda counters: print(
+                        f"Sync progress: found={counters.discovered} ready={counters.processed} "
+                        f"skipped={counters.skipped} failed={counters.failed} requires_ocr={counters.requires_ocr}",
+                        flush=True),
+            )
+            if source_ids:
+                requested_ids = list(dict.fromkeys(source_ids))
+                failures = 0
+                completed = 0
+                semaphore = asyncio.Semaphore(settings.sync_concurrency)
+
+                async def process_requested(requested_id: str) -> None:
+                    nonlocal failures, completed
+                    try:
+                        # get_metadata validates root membership and excluded ancestors.
+                        document = await drive.get_metadata(requested_id)
+                        outcome = await service.process_document(
+                            document, tenant_id=tenant_id, dry_run=not commit
+                        )
+                    except Exception as exc:
+                        failures += 1
+                        print(f"Source sync failed: {requested_id}: {type(exc).__name__}: {exc}", flush=True)
+                        completed += 1
+                        return
+                    path = (
+                        document.name
+                        if document.folder_path in {"", "."}
+                        else f"{document.folder_path}/{document.name}"
                     )
-                except Exception as exc:
-                    failures += 1
-                    print(f"Source sync failed: {document.folder_path}/{document.name}: {exc}")
-                    continue
-                path = (
-                    document.name
-                    if document.folder_path in {"", "."}
-                    else f"{document.folder_path}/{document.name}"
+                    completed += 1
+                    print(f"Source sync [{completed}/{len(requested_ids)}]: id={requested_id} status={outcome.value} {path}", flush=True)
+                    if outcome in {"failed", "requires_ocr"}:
+                        failures += 1
+
+                async def bounded(requested_id: str) -> None:
+                    async with semaphore:
+                        await process_requested(requested_id)
+
+                await asyncio.gather(*(bounded(requested_id) for requested_id in requested_ids))
+                if commit:
+                    await _save_manifest(factory, tenant_id, settings)
+                return 1 if failures else 0
+            baseline_token = await drive.get_start_page_token() if full and commit and not page_token else None
+            if page_token:
+                counters, next_token = await service.sync_changes(
+                    tenant_id=tenant_id, page_token=page_token, dry_run=not commit
                 )
-                print(f"Source sync: status={outcome.value} {path}")
+                print(f"Next Drive page token: {next_token}")
+            else:
+                counters = await service.sync(
+                    tenant_id=tenant_id,
+                    limit=None if full else limit,
+                    dry_run=not commit,
+                )
+            if baseline_token and not counters.failed and not counters.requires_ocr:
+                catchup, next_token = await service.sync_changes(tenant_id=tenant_id, page_token=baseline_token, dry_run=False)
+                for name in ("discovered", "processed", "skipped", "updated", "failed", "requires_ocr", "vectors_created"):
+                    setattr(counters, name, getattr(counters, name) + getattr(catchup, name))
+                counters.errors.extend(catchup.errors)
             if commit:
                 await _save_manifest(factory, tenant_id, settings)
-            return 1 if failures else 0
-        if page_token:
-            counters, next_token = await service.sync_changes(
-                tenant_id=tenant_id, page_token=page_token, dry_run=not commit
-            )
-            print(f"Next Drive page token: {next_token}")
-        else:
-            counters = await service.sync(
-                tenant_id=tenant_id,
-                limit=None if full else limit,
-                dry_run=not commit,
-            )
-        if commit:
-            await _save_manifest(factory, tenant_id, settings)
-        print(counters)
-        return 1 if counters.failed else 0
+                if (page_token or baseline_token) and not counters.failed and not counters.requires_ocr:
+                    async with factory() as session, session.begin():
+                        configured_source = await session.get(DataSource, data_source_id)
+                        if configured_source is not None:
+                            configured_source.changes_page_token = next_token
+            if result is not None:
+                result.update(asdict(counters))
+                if page_token or baseline_token:
+                    result["changes_page_token"] = next_token if not counters.failed and not counters.requires_ocr else page_token or baseline_token
+            print(counters)
+            return 1 if counters.failed or counters.requires_ocr else 0
     finally:
+        if isinstance(embeddings, OpenAIEmbeddingProvider):
+            await embeddings.close()
         if engine is not None:
             await engine.dispose()
 
 
 def _embeddings(settings: Settings) -> EmbeddingProvider:
-    if settings.embedding_provider == "http":
-        return HTTPEmbeddingProvider(
-            settings.embedding_http_url,
-            model=settings.embedding_model,
-            dimension=settings.embedding_dimension,
-            api_key=settings.embedding_http_api_key.get_secret_value(),
-        )
-    cache = EmbeddingCache(Path(settings.cache_dir) / "embeddings.sqlite3")
-    return LocalQwenEmbeddingProvider(
-        model_name=settings.embedding_model,
-        dimension=settings.embedding_dimension,
-        device=settings.embedding_device,
-        batch_size=settings.embedding_batch_size,
-        max_length=settings.embedding_max_length,
-        cache=cache,
-    )
+    return create_embedding_provider(settings)
 
 
 def _pinecone(settings: Settings) -> PineconeVectorStore:
@@ -354,20 +407,29 @@ def _pinecone(settings: Settings) -> PineconeVectorStore:
 
 
 async def _bootstrap(
-    factory: async_sessionmaker[AsyncSession], settings: Settings
+    factory: async_sessionmaker[AsyncSession], settings: Settings, *,
+    tenant_id: UUID | None = None, data_source_id: UUID | None = None,
 ) -> tuple[UUID, UUID]:
     async with factory() as session, session.begin():
-        tenant = await session.scalar(select(Tenant).where(Tenant.name == "default"))
+        tenant = await session.scalar(select(Tenant).where(Tenant.id == tenant_id if tenant_id else Tenant.name == "default").with_for_update())
+        if tenant_id and tenant is None:
+            raise ValueError("Requested tenant does not exist")
         if tenant is None:
             tenant = Tenant(name="default")
             session.add(tenant)
             await session.flush()
-        source = await session.scalar(
+        if tenant.status != "active":
+            raise ValueError("Tenant is inactive")
+        source = await session.get(DataSource, data_source_id) if data_source_id else await session.scalar(
             select(DataSource).where(
                 DataSource.tenant_id == tenant.id,
                 DataSource.name == "Google Drive",
             )
         )
+        if source is not None and (source.tenant_id != tenant.id or not source.enabled or source.config.get("root_folder_id") != settings.google_drive_root_folder_id):
+            raise ValueError("Data source is disabled or does not belong to the tenant/root")
+        if data_source_id and source is None:
+            raise ValueError("Requested data source does not exist")
         if source is None:
             source = DataSource(
                 tenant_id=tenant.id,
@@ -384,6 +446,13 @@ async def _save_manifest(
     factory: async_sessionmaker[AsyncSession], tenant_id: UUID, settings: Settings
 ) -> None:
     async with factory() as session, session.begin():
+        signature = provider_signature(_embeddings(settings), settings.embedding_model)
+        incompatible = await session.scalar(select(func.count()).select_from(DocumentChunk).where(
+            DocumentChunk.tenant_id == tenant_id, DocumentChunk.active.is_(True),
+            or_(DocumentChunk.metadata_json["embedding_signature"].as_string().is_(None),
+                DocumentChunk.metadata_json["embedding_signature"].as_string() != signature)))
+        if incompatible:
+            return  # Do not publish a manifest claiming a partially rebuilt index is compatible.
         total_documents = await session.scalar(
             select(func.count())
             .select_from(Document)
@@ -404,6 +473,7 @@ async def _save_manifest(
                 embedding_dimension=settings.embedding_dimension,
                 chunker_version=CHUNKER_VERSION,
                 parser_versions={
+                    "_embedding_signature": signature,
                     "pdf": PdfParser.version,
                     "docx": DocxParser.version,
                     "spreadsheet": SpreadsheetParser.version,

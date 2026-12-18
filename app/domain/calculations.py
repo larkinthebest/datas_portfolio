@@ -3,6 +3,7 @@ from __future__ import annotations
 import calendar
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -10,13 +11,13 @@ CENT = Decimal("0.01")
 
 
 class DepreciationInput(BaseModel):
-    acquisition_cost: Decimal = Field(gt=0)
-    residual_value: Decimal = Field(default=Decimal("0"), ge=0)
-    useful_life_months: int = Field(gt=0)
+    acquisition_cost: Decimal = Field(gt=0, max_digits=20, decimal_places=4)
+    residual_value: Decimal = Field(default=Decimal("0"), ge=0, max_digits=20, decimal_places=4)
+    useful_life_months: int = Field(gt=0, le=1200)
     start_date: date
     period_from: date
     period_to: date
-    rounding_mode: str = ROUND_HALF_UP
+    rounding_mode: Literal["ROUND_HALF_UP", "ROUND_HALF_EVEN", "ROUND_DOWN", "ROUND_UP"] = "ROUND_HALF_UP"
 
     @model_validator(mode="after")
     def validate_period(self) -> DepreciationInput:
@@ -24,6 +25,8 @@ class DepreciationInput(BaseModel):
             raise ValueError("Residual value must be below acquisition cost")
         if self.period_to < self.period_from:
             raise ValueError("period_to must be on or after period_from")
+        if self.start_date.year + self.useful_life_months // 12 >= 9999:
+            raise ValueError("Depreciation end exceeds supported dates")
         return self
 
 
@@ -55,12 +58,12 @@ def calculate_linear_depreciation(data: DepreciationInput) -> DepreciationResult
 
 
 class UtilityAllocationInput(BaseModel):
-    total_amount: Decimal
+    total_amount: Decimal = Field(max_digits=20, decimal_places=4)
     billing_period_from: date
     billing_period_to: date
     allocation_period_from: date
     allocation_period_to: date
-    allocation_basis: str = "days"
+    allocation_basis: Literal["days"] = "days"
     area_ratio: Decimal = Field(default=Decimal("1"), ge=0, le=1)
     occupancy_ratio: Decimal = Field(default=Decimal("1"), ge=0, le=1)
 
